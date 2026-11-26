@@ -1,29 +1,3 @@
-/*
- * scanner.h
- * ---------
- * Shared type definitions and function prototypes for the multi-threaded
- * TCP port scanner / banner grabber.
- *
- * Design summary
- * --------------
- *   main.c        -> parses CLI args, resolves the target, builds the list
- *                     of ports to scan, wires up the queue + thread pool,
- *                     waits for completion, prints the results table.
- *   threadpool.c  -> a fixed-size pool of worker threads pulling jobs from
- *                     a mutex/condvar-protected FIFO queue (producer once,
- *                     many consumers).
- *   network.c     -> non-blocking connect() + select()-based timeout logic
- *                     ("is this port open?").
- *   banner.c      -> once a socket is open, send a protocol-appropriate
- *                     probe and read back a greeting/response with its own
- *                     short read timeout.
- *
- * IMPORTANT: This tool performs active TCP connection attempts against a
- * target host. Only ever point it at hosts/networks you own or have
- * explicit written authorization to test. Unauthorized scanning of systems
- * you do not control may be illegal in your jurisdiction.
- */
-
 #ifndef SCANNER_H
 #define SCANNER_H
 
@@ -40,9 +14,6 @@
 #define DEFAULT_TIMEOUT_MS  1000
 #define MAX_HOST_LEN        256
 
-/* ------------------------------------------------------------------- */
-/* Global configuration parsed from the command line                    */
-/* ------------------------------------------------------------------- */
 typedef struct {
     char target_host[MAX_HOST_LEN];   /* hostname or IP literal, as typed */
     struct sockaddr_storage target_addr; /* resolved address, ready to use */
