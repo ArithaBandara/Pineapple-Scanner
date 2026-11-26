@@ -1,31 +1,3 @@
-/*
- * main.c
- * ------
- * CLI entry point: parses arguments, resolves the target, builds the port
- * list, wires up the task queue + thread pool, waits for the scan to
- * finish, and prints a results table.
- *
- * Usage:
- *   ./portscan -H <host> [-p <ports>] [-t <threads>] [-w <timeout_s>]
- *
- *   -H host      target hostname or IP address (required)
- *   -p ports     "80" | "1-1024" | "22,80,443,8080-8090"  (default: 1-1024)
- *   -t threads   worker pool size, 1-200                  (default: 50)
- *   -w timeout   per-connection timeout in seconds, may be fractional
- *                (e.g. 0.5)                                (default: 1.0)
- *   -r timeout   banner-read timeout in seconds            (default: 1.5)
- *   -n           don't load/save/diff the per-target scan history
- *
- * NOTE: -h is reserved by getopt convention for "help", so the target
- * host flag here is capital -H to avoid colliding with a --help style
- * usage message.
- *
- * Scan history: unless -n is given, every scan is automatically compared
- * against the previous scan of the same target (if any) and then saved
- * as the new baseline, under $HOME/.portscan_history/. This is how you
- * get a "what changed since last time" report for free.
- */
-
 #include "scanner.h"
 
 #include <stdio.h>
@@ -38,10 +10,6 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 
-/* ------------------------------------------------------------------- */
-/* Port spec parsing: "80" / "1-1024" / "22,80,443,8080-8090"           */
-/* ------------------------------------------------------------------- */
-
 static int int_cmp(const void *a, const void *b) {
     return (*(const int *)a) - (*(const int *)b);
 }
@@ -49,18 +17,11 @@ static int int_cmp(const void *a, const void *b) {
 int parse_port_spec(const char *spec, int **out_ports) {
     if (!spec || !*spec) return -1;
 
-    /* First pass: figure out an upper bound on how many ports this could
-     * expand to, so we can allocate once. Worst case is every character
-     * is a distinct single-port entry; ranges only ever shrink that
-     * bound relative to their character count, so this is always safe. */
     size_t max_possible = 1;
     for (const char *c = spec; *c; c++) {
         if (*c == ',') max_possible++;
     }
 
-    /* A single range like "1-65535" needs up to 65535 slots even though
-     * it has no commas, so use the theoretical max port count as a floor
-     * for the allocation instead of trusting comma-counting alone. */
     size_t cap = max_possible > 65535 ? max_possible : 65535;
     int *buf = malloc(cap * sizeof(int));
     if (!buf) return -1;
@@ -72,7 +33,6 @@ int parse_port_spec(const char *spec, int **out_ports) {
     char *saveptr_outer = NULL;
     char *token = strtok_r(copy, ",", &saveptr_outer);
     while (token) {
-        /* Trim incidental whitespace around the token. */
         while (isspace((unsigned char)*token)) token++;
         char *end = token + strlen(token);
         while (end > token && isspace((unsigned char)*(end - 1))) *--end = '\0';
@@ -104,8 +64,6 @@ int parse_port_spec(const char *spec, int **out_ports) {
 
         for (long p = lo; p <= hi; p++) {
             if (n >= cap) {
-                /* Should be unreachable given the cap computation above,
-                 * but guard against it rather than overflow the buffer. */
                 size_t new_cap = cap * 2;
                 int *grown = realloc(buf, new_cap * sizeof(int));
                 if (!grown) { free(buf); free(copy); return -1; }
@@ -121,8 +79,6 @@ int parse_port_spec(const char *spec, int **out_ports) {
 
     if (n == 0) { free(buf); return -1; }
 
-    /* Sort then de-duplicate, so overlapping ranges like "20-25,22,22"
-     * don't scan the same port twice. */
     qsort(buf, n, sizeof(int), int_cmp);
     size_t unique = 1;
     for (size_t i = 1; i < n; i++) {
@@ -132,18 +88,14 @@ int parse_port_spec(const char *spec, int **out_ports) {
     }
 
     int *shrunk = realloc(buf, unique * sizeof(int));
-    *out_ports = shrunk ? shrunk : buf; /* realloc-to-smaller can't fail in practice */
+    *out_ports = shrunk ? shrunk : buf;
     return (int)unique;
 }
-
-/* ------------------------------------------------------------------- */
-/* Target resolution                                                    */
-/* ------------------------------------------------------------------- */
 
 static bool resolve_target(scan_config_t *cfg) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;   /* accept IPv4 or IPv6 */
+    hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
     int rc = getaddrinfo(cfg->target_host, NULL, &hints, &res);
@@ -153,8 +105,6 @@ static bool resolve_target(scan_config_t *cfg) {
         return false;
     }
 
-    /* Take the first result. Store the raw sockaddr; per-port code fills
-     * in sin_port/sin6_port later. */
     memcpy(&cfg->target_addr, res->ai_addr, res->ai_addrlen);
     cfg->addr_len = (socklen_t)res->ai_addrlen;
     cfg->family   = res->ai_family;
@@ -180,10 +130,6 @@ static void print_resolved_target(const scan_config_t *cfg) {
         printf("Target      : %s (%s)\n", cfg->target_host, ip_str);
     }
 }
-
-/* ------------------------------------------------------------------- */
-/* CLI                                                                   */
-/* ------------------------------------------------------------------- */
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -213,7 +159,6 @@ static double parse_seconds_arg(const char *s, bool *ok) {
 }
 
 static void parse_args(int argc, char **argv, scan_config_t *cfg) {
-    /* Defaults */
     memset(cfg, 0, sizeof(*cfg));
     cfg->thread_count       = DEFAULT_THREADS;
     cfg->connect_timeout_ms = DEFAULT_TIMEOUT_MS;
@@ -287,10 +232,6 @@ static void parse_args(int argc, char **argv, scan_config_t *cfg) {
     }
 }
 
-/* ------------------------------------------------------------------- */
-/* Results table                                                        */
-/* ------------------------------------------------------------------- */
-
 static int result_cmp(const void *a, const void *b) {
     return ((const scan_result_t *)a)->port - ((const scan_result_t *)b)->port;
 }
@@ -315,10 +256,6 @@ static void print_results(result_store_t *rs) {
                rs->items[i].banner[0] ? rs->items[i].banner : "(no banner)");
     }
 }
-
-/* ------------------------------------------------------------------- */
-/* main                                                                  */
-/* ------------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
     scan_config_t cfg;
@@ -346,12 +283,8 @@ int main(int argc, char **argv) {
         scan_task_t task = { .port = cfg.ports[i] };
         task_queue_push(&queue, task);
     }
-    /* All work is enqueued up front, so it's safe to signal shutdown
-     * immediately; task_queue_pop() still drains every already-queued
-     * item before any worker sees "no more work". */
     task_queue_shutdown(&queue);
 
-    /* Never spin up more workers than there is work to do. */
     if (cfg.thread_count > cfg.port_count) {
         cfg.thread_count = cfg.port_count;
     }
@@ -359,7 +292,7 @@ int main(int argc, char **argv) {
     thread_pool_t *pool = thread_pool_create(&cfg, &queue, &results, cfg.port_count);
     thread_pool_join(pool);
 
-    print_results(&results); /* sorts results.items by port as a side effect */
+    print_results(&results);
 
     printf("\nScan complete: %d/%d ports open.\n", results.count, cfg.port_count);
 

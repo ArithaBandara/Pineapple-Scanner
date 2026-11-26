@@ -1,33 +1,9 @@
-/*
- * threadpool.c
- * ------------
- * A classic bounded producer/consumer queue guarded by a mutex + condition
- * variable, plus the fixed-size worker pool that drains it.
- *
- * Concurrency notes:
- *   - Exactly one producer (main thread) fills the queue up front, then
- *     calls task_queue_shutdown(). Many consumer threads (workers) call
- *     task_queue_pop() in a loop.
- *   - The mutex protects head/tail/count/shutting_down. The condition
- *     variable `not_empty` lets pop() sleep (instead of busy-spinning)
- *     while the queue is empty but not yet shut down.
- *   - Shutdown is "drain, then stop": once shutting_down is set, pop()
- *     still hands out any items already queued; it only returns false
- *     once the queue is BOTH empty AND shutting down. This guarantees
- *     every pushed task gets processed exactly once, even though all
- *     tasks are pushed before shutdown is signalled.
- */
-
 #include "scanner.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-/* ------------------------------------------------------------------- */
-/* Task queue                                                           */
-/* ------------------------------------------------------------------- */
 
 void task_queue_init(task_queue_t *q, int capacity) {
     q->tasks = calloc((size_t)capacity, sizeof(scan_task_t));
@@ -58,9 +34,6 @@ void task_queue_destroy(task_queue_t *q) {
 void task_queue_push(task_queue_t *q, scan_task_t task) {
     pthread_mutex_lock(&q->lock);
 
-    /* All tasks are enqueued once, up front, sized exactly to port_count,
-     * so the queue never actually fills; this guard just keeps the code
-     * defensively correct if that assumption ever changes. */
     if (q->count == q->capacity) {
         fprintf(stderr, "fatal: task queue overflow (capacity=%d)\n", q->capacity);
         pthread_mutex_unlock(&q->lock);
@@ -83,7 +56,6 @@ bool task_queue_pop(task_queue_t *q, scan_task_t *out) {
     }
 
     if (q->count == 0) {
-        /* Empty AND shutting down: nothing left to do, ever. */
         pthread_mutex_unlock(&q->lock);
         return false;
     }
@@ -99,13 +71,9 @@ bool task_queue_pop(task_queue_t *q, scan_task_t *out) {
 void task_queue_shutdown(task_queue_t *q) {
     pthread_mutex_lock(&q->lock);
     q->shutting_down = true;
-    pthread_cond_broadcast(&q->not_empty); /* wake every sleeping worker */
+    pthread_cond_broadcast(&q->not_empty);
     pthread_mutex_unlock(&q->lock);
 }
-
-/* ------------------------------------------------------------------- */
-/* Result store                                                         */
-/* ------------------------------------------------------------------- */
 
 void result_store_init(result_store_t *rs, int initial_capacity) {
     if (initial_capacity < 1) initial_capacity = 1;
@@ -147,21 +115,11 @@ void result_store_add(result_store_t *rs, scan_result_t r) {
     pthread_mutex_unlock(&rs->lock);
 }
 
-/* ------------------------------------------------------------------- */
-/* Worker thread body                                                   */
-/* ------------------------------------------------------------------- */
-
-/* Passed to each worker thread; keeps pthread_create's single void* arg
- * bundle small and explicit rather than reaching through globals. */
 typedef struct {
     thread_pool_t *pool;
 } worker_arg_t;
 
 static void print_progress_locked(thread_pool_t *pool) {
-    /* Caller holds pool->progress_lock. Draws a simple in-place progress
-     * bar using ANSI escape codes: \r returns the cursor to column 0 and
-     * \033[K clears to end of line, so each update overwrites the last
-     * instead of scrolling the terminal. */
     int done = pool->completed;
     int total = pool->total;
     int pct = total > 0 ? (done * 100) / total : 100;
@@ -193,11 +151,9 @@ static void *worker_main(void *arg) {
             result.port = task.port;
             result.state = PORT_OPEN;
             grab_banner(cfg, sock, task.port, result.banner, sizeof(result.banner));
-            close(sock); /* each worker owns and closes its own socket */
+            close(sock);
             result_store_add(pool->results, result);
         }
-        /* PORT_CLOSED / PORT_FILTERED: nothing to record, matches nmap-style
-         * "only report what's actually reachable" default behavior. */
 
         pthread_mutex_lock(&pool->progress_lock);
         pool->completed++;
@@ -208,10 +164,6 @@ static void *worker_main(void *arg) {
     free(wa);
     return NULL;
 }
-
-/* ------------------------------------------------------------------- */
-/* Pool lifecycle                                                       */
-/* ------------------------------------------------------------------- */
 
 thread_pool_t *thread_pool_create(const scan_config_t *cfg,
                                    task_queue_t *queue,
@@ -256,11 +208,8 @@ thread_pool_t *thread_pool_create(const scan_config_t *cfg,
         if (rc != 0) {
             fprintf(stderr, "fatal: pthread_create failed for worker %d (errno=%d)\n", i, rc);
             free(wa);
-            /* Shut the queue down so already-started workers can exit
-             * cleanly, then bail out rather than limping along
-             * under-resourced. */
             task_queue_shutdown(queue);
-            pool->worker_count = i; /* only join the ones actually created */
+            pool->worker_count = i;
             thread_pool_join(pool);
             exit(EXIT_FAILURE);
         }
@@ -273,8 +222,6 @@ void thread_pool_join(thread_pool_t *pool) {
     for (int i = 0; i < pool->worker_count; i++) {
         pthread_join(pool->workers[i], NULL);
     }
-    /* Final newline so the shell prompt doesn't land on top of the
-     * in-place progress bar. */
     fprintf(stderr, "\n");
 }
 

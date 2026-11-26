@@ -1,29 +1,3 @@
-/*
- * history.c
- * ---------
- * Persistent per-target scan baselines, plus diffing the current scan
- * against the previous one.
- *
- * This is the one feature stock `nmap` does not give you for free: nmap
- * will happily rescan a host, but to see *what changed* since last time
- * you'd normally save two XML reports (-oX) and run its separate `ndiff`
- * companion tool against them yourself. Here it's automatic - every scan
- * doubles as the baseline for the next one, so newly-opened ports,
- * closed ports, and banner/version changes ("nginx 1.24 -> 1.26") show up
- * immediately with zero extra steps and nothing to remember to save.
- *
- * Storage format: one small, human-readable, greppable text file per
- * target at
- *
- *     $HOME/.portscan_history/<sanitized-target>.tsv
- *
- * ("$TMPDIR"-equivalent /tmp if $HOME isn't set), a header line recording
- * when the scan ran, followed by one "<port>\t<banner>" row per open
- * port. Writes go to a temp file and are rename()'d into place, which is
- * atomic on POSIX filesystems, so a crash mid-write can never corrupt an
- * existing baseline.
- */
-
 #include "scanner.h"
 
 #include <stdio.h>
@@ -36,10 +10,6 @@
 
 #define HISTORY_DIRNAME ".portscan_history"
 #define HISTORY_PATH_LEN 1024
-
-/* ------------------------------------------------------------------- */
-/* Path helpers                                                         */
-/* ------------------------------------------------------------------- */
 
 static bool ensure_history_dir(char *out_dir, size_t out_dir_len) {
     const char *home = getenv("HOME");
@@ -56,9 +26,6 @@ static bool ensure_history_dir(char *out_dir, size_t out_dir_len) {
     return true;
 }
 
-/* Keeps alphanumerics, '.', and '-'; everything else (including ':' from
- * IPv6 literals) becomes '_'. Doesn't need to be reversible, just stable
- * and filesystem-safe. */
 static void sanitize_filename(const char *in, char *out, size_t out_len) {
     size_t j = 0;
     for (size_t i = 0; in[i] != '\0' && j + 1 < out_len; i++) {
@@ -84,10 +51,6 @@ static int result_port_cmp(const void *a, const void *b) {
     return ((const scan_result_t *)a)->port - ((const scan_result_t *)b)->port;
 }
 
-/* ------------------------------------------------------------------- */
-/* Load                                                                 */
-/* ------------------------------------------------------------------- */
-
 bool history_load_previous(const scan_config_t *cfg, scan_result_t **out_items,
                             int *out_count, time_t *out_when) {
     *out_items = NULL;
@@ -98,15 +61,13 @@ bool history_load_previous(const scan_config_t *cfg, scan_result_t **out_items,
     if (!build_history_path(cfg, path, sizeof(path))) return false;
 
     FILE *f = fopen(path, "r");
-    if (!f) return false; /* no baseline yet - a normal first-run state */
+    if (!f) return false;
 
     char line[512];
     if (!fgets(line, sizeof(line), f)) { fclose(f); return false; }
 
     long long epoch = 0;
     if (sscanf(line, "# scanned_at=%lld", &epoch) != 1) {
-        /* Doesn't look like our file; treat as "no usable baseline"
-         * rather than crashing on a foreign/corrupt file. */
         fclose(f);
         return false;
     }
@@ -118,7 +79,7 @@ bool history_load_previous(const scan_config_t *cfg, scan_result_t **out_items,
 
     while (fgets(line, sizeof(line), f)) {
         char *tab = strchr(line, '\t');
-        if (!tab) continue; /* skip malformed row rather than aborting */
+        if (!tab) continue;
         *tab = '\0';
 
         char *endptr = NULL;
@@ -135,7 +96,7 @@ bool history_load_previous(const scan_config_t *cfg, scan_result_t **out_items,
         if (count == capacity) {
             int new_cap = capacity * 2;
             scan_result_t *grown = realloc(items, (size_t)new_cap * sizeof(scan_result_t));
-            if (!grown) break; /* keep what we successfully parsed so far */
+            if (!grown) break;
             items = grown;
             capacity = new_cap;
         }
@@ -157,10 +118,6 @@ bool history_load_previous(const scan_config_t *cfg, scan_result_t **out_items,
     return true;
 }
 
-/* ------------------------------------------------------------------- */
-/* Save                                                                 */
-/* ------------------------------------------------------------------- */
-
 void history_save_current(const scan_config_t *cfg, const scan_result_t *items, int count) {
     char path[HISTORY_PATH_LEN];
     if (!build_history_path(cfg, path, sizeof(path))) return;
@@ -178,8 +135,6 @@ void history_save_current(const scan_config_t *cfg, const scan_result_t *items, 
 
     fprintf(f, "# scanned_at=%lld target=%s\n", (long long)time(NULL), cfg->target_host);
     for (int i = 0; i < count; i++) {
-        /* banner.c already collapses banners to a single printable,
-         * tab-free line, so a raw TSV row is safe here. */
         fprintf(f, "%d\t%s\n", items[i].port, items[i].banner);
     }
 
@@ -189,10 +144,6 @@ void history_save_current(const scan_config_t *cfg, const scan_result_t *items, 
         remove(tmp_path);
     }
 }
-
-/* ------------------------------------------------------------------- */
-/* Diff                                                                 */
-/* ------------------------------------------------------------------- */
 
 static void format_relative_time(time_t when, char *out, size_t out_len) {
     double diff = difftime(time(NULL), when);
@@ -219,9 +170,6 @@ void history_print_diff(const scan_result_t *prev, int prev_count, time_t prev_w
     int i = 0, j = 0;
     int new_count = 0, closed_count = 0, changed_count = 0, unchanged_count = 0;
 
-    /* Both arrays are pre-sorted ascending by port, so a linear
-     * two-pointer merge finds every NEW / CLOSED / CHANGED port in a
-     * single O(n) pass - the same technique `diff` uses on sorted input. */
     while (i < prev_count && j < curr_count) {
         if (prev[i].port < curr[j].port) {
             printf("  - closed   %-6d (was: %s)\n", prev[i].port, prev[i].banner);
